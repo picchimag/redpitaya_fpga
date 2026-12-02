@@ -6,7 +6,7 @@
 // - Only edit: USER MAP and USER INSTANTIATION
 //
 // Register map (offset = 4 * index):
-//   0x00 control    : [0]arm [1]clear_ts [2]reset [3]snap [4]ack
+//   0x00 control    : [0]arm [1]clear_ts [2]reset [3]snap [4]ack [5]mark_en
 //   0x04 frame_len  : [ADDR_BITS-2:0] records per buffer before swap
 //   0x08 flush_ticks: [31:0] clock cycles before a forced swap of a partial
 //                     buffer (0 = never). Clock cycles, not us -- the
@@ -23,6 +23,7 @@
 //   ---- read-only (regs 12..31) ----
 //   0x30 status     : [0]ready [1]ready_buf [2]dropped_nonzero
 //                     [3]skipped_nonzero [4]busy [5]avg_ready [6]trig_level
+//                     [7]mark_lost (sticky)
 //   0x34 ready_count
 //   0x38 dropped
 //   0x3C ts_snap_lo : timestamp[31:0]
@@ -31,6 +32,7 @@
 //   0x48 events_hi  : total_events[45:32]
 //   0x4C skipped    : triggers ignored (busy / dead / window not primed)
 //   0x50 live       : [15:0] energy_now (signed) [17:16] dir_now
+//   0x54 marks      : direction changes seen while mark_en (lifetime)
 // -------------------------------------------------------------
 module trig_logger_axi_wrap #(
     // AXI
@@ -131,6 +133,8 @@ module trig_logger_axi_wrap #(
     wire [ADDR_BITS-1:0]      ready_count;
     wire               [31:0] dropped;
     wire               [31:0] skipped;
+    wire               [31:0] marks;
+    wire                      mark_lost;
     wire [TS_WIDTH-1:0]       ts_snap;
     wire [TS_WIDTH-1:0]       total_events;
     wire                      busy;
@@ -159,7 +163,7 @@ module trig_logger_axi_wrap #(
             if (write_fire && widx < (N_REGS - N_READONLY))
                 regs[widx] <= (regs[widx] & ~wmask32(s_axi_wstrb))
                             | (s_axi_wdata &  wmask32(s_axi_wstrb));
-            regs[12] <= {25'd0, trig_level, avg_ready, busy,
+            regs[12] <= {24'd0, mark_lost, trig_level, avg_ready, busy,
                          (skipped != 32'd0), (dropped != 32'd0), ready_buf, ready};
             regs[13] <= {{(32-ADDR_BITS){1'b0}}, ready_count};
             regs[14] <= dropped;
@@ -169,6 +173,7 @@ module trig_logger_axi_wrap #(
             regs[18] <= {{(32-(TS_WIDTH-32)){1'b0}}, total_events[TS_WIDTH-1:32]};
             regs[19] <= skipped;
             regs[20] <= {{(32-E_WIDTH-DIR_WIDTH){1'b0}}, dir_now, energy_now};
+            regs[21] <= marks;
         end
     end
 
@@ -210,6 +215,7 @@ module trig_logger_axi_wrap #(
     wire               ctrl_reset  = control[2];
     wire               snap        = control[3];
     wire               ack         = control[4];
+    wire               mark_en     = control[5];
     wire [ADDR_BITS-1:0] frame_len = regs[1][ADDR_BITS-1:0];   // +0x04
     wire        [31:0] flush_ticks = regs[2];                  // +0x08
     wire         [3:0] log_n_avg   = regs[3][3:0];             // +0x0C
@@ -255,6 +261,7 @@ module trig_logger_axi_wrap #(
         .trig_invert  (trig_invert),
         .snap         (snap),
         .ack          (ack),
+        .mark_en      (mark_en),
         .x_in         (x_in),
         .dir_in       (dir_in),
         .trig_bus     (trig_bus),
@@ -267,6 +274,8 @@ module trig_logger_axi_wrap #(
         .ready_count  (ready_count),
         .dropped      (dropped),
         .skipped      (skipped),
+        .marks        (marks),
+        .mark_lost    (mark_lost),
         .ts_snap      (ts_snap),
         .total_events (total_events),
         .busy         (busy),

@@ -19,7 +19,7 @@ exp_p[7:0] ++ exp_n[7:0] ──► trig_bus ──► trig_sel ──┘        
 | bits | field | notes |
 |---|---|---|
 | `[45:0]`  | timestamp | **clock cycles**, 8 ns at 125 MHz; 46-bit ⇒ 6.5-day wrap |
-| `[47:46]` | direction | signed 2-bit: `00`=0, `01`=+1, `11`=−1 (`10` unused) |
+| `[47:46]` | direction | signed 2-bit: `00`=0, `01`=+1, `11`=−1; `10` = **marker** |
 | `[63:48]` | energy | **signed int16**, the boxcar average as computed |
 
 46 + 2 + 16 = 64 exactly, no spare bits and no padding.
@@ -35,6 +35,60 @@ that design has:
   wrap. For a longer run, pass the records through `unwrap_ts()` before
   converting to seconds — the tie-point stream makes the rollover unambiguous.
   Do not assert `clear_ts` mid-run.
+
+## Direction-change markers: calibrating this clock
+
+With `mark_en` set, every direction change also writes a record carrying
+direction code **`2'b10`** — the one code the direction encoder never produces
+— with the **flip index** in place of the energy. Markers ride the same
+BRAM → CDMA → DDR path as the events, so there is no new register to poll and
+no record-format change.
+
+The point is clock calibration. Put a reference square wave on IN2 — one
+derived from a rubidium or GPS standard — and every edge is an instant whose
+absolute time is known. Timestamping it with the cycle counter makes this
+module a **reciprocal frequency counter gated by that reference**: the cycles
+between consecutive markers are a direct measurement of what this clock
+actually ran at over that interval, so the event timestamps can be corrected
+onto the reference timebase in analysis.
+
+That is what makes it unnecessary to feed the standard into `adc_clk_p_i/n_i`.
+Doing so risks `pll_0` losing lock, and because `rst_0/peripheral_aresetn` is
+driven from `dcm_locked`, one lost edge zeroes the whole AXI register bank and
+silently stops the logger — see `LESSONSLEARNED.md`. Markers get the accuracy
+without putting an external signal anywhere near the clock tree.
+
+**Set `dir_thr_pos = dir_thr_neg = 0`** (the register default) so each
+reference edge gives exactly one crossing. With a dead zone, one physical
+transition produces two code changes and therefore two markers.
+
+Precision: an edge is localised to ±1 cycle, σ = 8 ns/√12 = 2.3 ns, and an
+interval has two of those, so a single interval of length *T* has fractional
+precision ≈ 3.3×10⁻⁹/*T*. One 0.5 s gate is therefore ~6.6×10⁻⁹ — well above
+the oscillator's own short-term instability, so **the per-interval numbers are
+mostly counting noise and must be smoothed before being read as anything
+physical.** A least-squares fit over *N* markers spanning *T* does far better,
+σ ≈ 2.3×10⁻⁹·√(12/*N*)/*T*, which for an hour of 2 Hz markers is around
+10⁻¹³. `clock_from_markers()` returns both, with its own precision estimate.
+
+**The mixed stream is not monotonic.** An event record is stored `n_delay`
+cycles after the instant it carries, while a marker is stored almost at once,
+so a marker can be written ahead of an event bearing an earlier timestamp —
+the testbench demonstrates an 11-cycle backwards step. Events alone are
+strictly increasing and markers alone are strictly increasing, so the host
+calls `split_markers()` first and `unwrap_ts()` tests for a drop of half the
+counter span rather than for any drop at all. `unpack()` refuses a stream that
+still contains markers, because one decoded as an event would be a
+direction-0 record with a nonsense energy — a silent pollution of the energy
+spectrum.
+
+An event record wins the BRAM port; a pending marker takes the next free
+cycle. `status[7]` (`mark_lost`) is sticky and set only if a second change
+arrives before the pending marker reached the port, i.e. chatter within a
+cycle or two — impossible with a clean square wave. A marker lost because both
+buffers were full counts in `dropped` and shows up as a gap in the flip index,
+which `clock_from_markers()` uses to keep the interval correct rather than
+reading it as a clock that ran twice as fast.
 
 ## Front end
 
@@ -104,7 +158,7 @@ conversion for you.
 
 | off | reg | fields |
 |---|---|---|
-| 0x00 | control | `[0]`arm `[1]`clear_ts `[2]`reset `[3]`snap `[4]`ack |
+| 0x00 | control | `[0]`arm `[1]`clear_ts `[2]`reset `[3]`snap `[4]`ack `[5]`mark_en |
 | 0x04 | frame_len | records/buffer, 1..4096 (`2^(ADDR_BITS-1)`) |
 | 0x08 | flush_ticks | **clock cycles** before a partial-buffer swap (0=never) |
 | 0x0C | log_n_avg | `[3:0]` boxcar = 2^log_n_avg samples, clamped to 11 |
@@ -112,22 +166,26 @@ conversion for you.
 | 0x14 | trig_dead | `[31:0]` holdoff cycles after a record |
 | 0x18 / 0x1C | dir_thr_pos / dir_thr_neg | signed (both reset to 0) |
 | 0x20 | trig_cfg | `[3:0]`trig_sel `[4]`trig_invert |
-| 0x30 | status (ro) | `[0]`ready `[1]`ready_buf `[2]`dropped≠0 `[3]`skipped≠0 `[4]`busy `[5]`avg_ready `[6]`trig_level |
+| 0x30 | status (ro) | `[0]`ready `[1]`ready_buf `[2]`dropped≠0 `[3]`skipped≠0 `[4]`busy `[5]`avg_ready `[6]`trig_level `[7]`mark_lost |
 | 0x34 / 0x38 | ready_count / dropped | ro |
 | 0x3C / 0x40 | ts_snap_lo / hi | ro (tie-point read; hi = ts`[45:32]`, 14 bits) |
 | 0x44 / 0x48 | events_lo / hi | ro |
 | 0x4C | skipped | ro (triggers ignored: busy, dead, or not primed) |
 | 0x50 | live | ro `[15:0]`energy_now (signed) `[17:16]`dir_now |
+| 0x54 | marks | ro direction changes seen while `mark_en` (lifetime) |
 
 The register bank is 32 words (`LOG_NPAR=5`), regs 0–11 writable and 12–31
 read-only, so there is room to add fields without moving anything.
 
 ## Simulation
 
-`rtl/trig_logger.v` has a self-checking testbench — 43 checks covering the
+`rtl/trig_logger.v` has a self-checking testbench — 68 checks covering the
 boxcar (constants, a known 4-sample window, negative input, priming, re-priming,
 clamping), direction coding, record packing, the `n_delay` latch, re-trigger
-rejection, the ping-pong/ack cycle, `trig_invert` and `trig_sel`. It also dumps
+rejection, the ping-pong/ack cycle, `trig_invert`, `trig_sel`, and the direction-change markers (enable/disable,
+code and flip index, the interval identity against an independently counted
+reference, event-vs-marker port arbitration, and the non-monotonic
+interleaving). It also dumps
 `records.hex`, which `sim/check_records.py` decodes with the **real host
 driver**, so an RTL-vs-host layout disagreement fails in simulation instead of
 surfacing as a mangled energy axis weeks into an experiment. See
@@ -137,6 +195,10 @@ surfacing as a mangled energy axis weeks into an experiment. See
 cd sim
 xvlog tb_trig_logger.v ../rtl/trig_logger.v && xelab tb_trig_logger -s tbsim
 xsim tbsim -runall && python check_records.py
+
+# or, without Vivado:
+iverilog -g2005 -o tb.out tb_trig_logger.v ../rtl/trig_logger.v
+./tb.out && python3 check_records.py
 ```
 
 ## Block design: what still has to be done in the GUI
@@ -201,6 +263,10 @@ write_bd_tcl -force -include_layout projects/trig_logger/bd.tcl
 vivado -mode batch -source scripts/build.tcl -tclargs trig_logger
 cp projects/trig_logger/trig_logger.bit ../redpitaya_control/bitfiles/
 ```
+
+The markers need **no block-design change** — IN2 and the BRAM port are
+already wired, and `mark_en` is a control-register bit. Only the RTL and the
+host changed, so step 2's module reference picks it up on a regenerate.
 
 > **Re-run `make_project.tcl`, not just `build.tcl`, after any edit to
 > `rtl/trig_logger.v`.** Editing the RTL behind a module-reference block does
