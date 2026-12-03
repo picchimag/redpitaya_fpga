@@ -96,7 +96,6 @@ module trig_logger #(
     input  wire                       trig_invert,// 1 = trigger on the falling edge of the pin
     input  wire                       snap,       // rising edge latches counter into ts_snap
     input  wire                       ack,        // PS acknowledges it has drained ready_buf
-    input  wire                       mark_en,    // 1 = write a marker record on every direction change
 
     // ---- data inputs ----
     input  wire signed [DATA_WIDTH-1:0] x_in,     // IN1, energy
@@ -115,8 +114,6 @@ module trig_logger #(
     output reg  [ADDR_BITS-1:0]       ready_count, // valid records in the ready buffer
     output reg  [31:0]                dropped,     // records lost (both buffers occupied)
     output reg  [31:0]                skipped,     // triggers ignored (busy / dead / not primed)
-    output reg  [31:0]                marks,       // direction changes seen while mark_en (lifetime)
-    output reg                        mark_lost,   // sticky: a marker was overwritten before it was stored
     output reg  [TS_WIDTH-1:0]        ts_snap,     // latched counter (tie-point read)
     output reg  [TS_WIDTH-1:0]        total_events,// lifetime written-record count
     output wire                       busy,        // in the n_delay wait or the holdoff
@@ -264,47 +261,6 @@ module trig_logger #(
     wire ack_edge = ack & ~ack_d;
 
     // ---------------------------------------------------------------
-    // Direction-change markers (clock calibration)
-    //
-    // With a reference square wave on IN2 -- one derived from a rubidium or
-    // GPS standard -- every direction change is an edge whose absolute time is
-    // known. Timestamping it with this counter turns the module into a
-    // reciprocal frequency counter gated by that reference: the cycles between
-    // consecutive markers give the clock's actual rate over that interval, so
-    // the records can be corrected onto the reference timebase in analysis.
-    // That is what makes it unnecessary to feed the reference into the ADC
-    // clock, which is the thing that risks losing MMCM lock and resetting the
-    // whole design.
-    //
-    // A marker is an ordinary 64-bit record carrying direction code 2'b10 --
-    // the one code the direction encoder never produces -- with the flip index
-    // in the energy field, so a lost marker shows up as a gap in that index
-    // rather than as a silently wrong interval. No record-format change and no
-    // polling: markers ride the same BRAM -> CDMA -> DDR path as the events.
-    //
-    // The timestamp is latched at the change. The BRAM write can be deferred
-    // one or more cycles because an event record has priority for the port, so
-    // the stored order is not strictly the timestamp order -- events are
-    // themselves written n_delay cycles after the instant they carry. Events
-    // alone are strictly increasing, and markers alone are strictly
-    // increasing; only the interleaving can be out of order, by at most
-    // n_delay cycles. The host splits the two streams before unwrapping, so
-    // this is not visible downstream.
-    //
-    // mark_en is sampled continuously. While it is low, dir_prev tracks
-    // dir_now, so enabling it mid-run cannot emit a spurious marker for a
-    // change that happened while it was off.
-    // ---------------------------------------------------------------
-    wire mark_active = arm && mark_en;
-
-    reg  [DIR_WIDTH-1:0] dir_prev;
-    reg                  mark_pend;
-    reg  [REC_WIDTH-1:0] mark_data;
-    reg  [15:0]          flip_idx;
-
-    wire mark_flip = mark_active && (dir_now != dir_prev);
-
-    // ---------------------------------------------------------------
     // Front end: trigger -> n_delay wait -> record, then trig_dead holdoff
     // ---------------------------------------------------------------
     localparam [1:0] S_IDLE = 2'd0, S_WAIT = 2'd1, S_DEAD = 2'd2;
@@ -376,43 +332,6 @@ module trig_logger #(
     end
 
     // ---------------------------------------------------------------
-    // One write port, two sources: an event record wins, a pending marker
-    // takes the next free cycle. Nothing else in the writer changes.
-    // ---------------------------------------------------------------
-    wire                 mk_valid = mark_pend && !rec_valid;
-    wire                 wr_valid = rec_valid || mk_valid;
-    wire [REC_WIDTH-1:0] wr_data  = rec_valid ? rec_data : mark_data;
-
-    always @(posedge clk) begin
-        if (rst) begin
-            dir_prev  <= {DIR_WIDTH{1'b0}};
-            mark_pend <= 1'b0;
-            mark_data <= {REC_WIDTH{1'b0}};
-            flip_idx  <= 16'd0;
-            marks     <= 32'd0;
-            mark_lost <= 1'b0;
-        end else begin
-            if (!mark_active) begin
-                dir_prev  <= dir_now;       // track while disabled
-                mark_pend <= 1'b0;
-            end else begin
-                if (mk_valid) mark_pend <= 1'b0;
-                if (mark_flip) begin
-                    dir_prev  <= dir_now;
-                    mark_data <= { flip_idx, 2'b10, ts };
-                    mark_pend <= 1'b1;
-                    flip_idx  <= flip_idx + 1'b1;
-                    marks     <= marks + 1'b1;
-                    // Only reachable if the direction changes again before the
-                    // previous marker reached the port, i.e. chatter within a
-                    // cycle or two. Sticky so it cannot be missed.
-                    if (mark_pend && !mk_valid) mark_lost <= 1'b1;
-                end
-            end
-        end
-    end
-
-    // ---------------------------------------------------------------
     // Ping-pong writer (same structure as event_logger)
     // ---------------------------------------------------------------
     reg                wr_buf;              // buffer currently being filled
@@ -452,7 +371,7 @@ module trig_logger #(
                 flush_cnt <= 32'd0;
             end else if (held_full) begin
                 // buffer full, waiting for predecessor to be acked
-                if (wr_valid) dropped <= dropped + 1'b1;   // nowhere to store
+                if (rec_valid) dropped <= dropped + 1'b1;   // nowhere to store
                 if (!ready) begin
                     // predecessor drained -> publish the held buffer, swap
                     ready       <= 1'b1;
@@ -463,9 +382,9 @@ module trig_logger #(
                     held_full   <= 1'b0;
                     flush_cnt   <= 32'd0;
                 end
-            end else if (wr_valid) begin
-                // write one record (an event, or a deferred marker)
-                bram_din  <= wr_data;
+            end else if (rec_valid) begin
+                // write one record
+                bram_din  <= rec_data;
                 bram_addr <= { wr_buf, wr_idx };
                 bram_en   <= 1'b1;
                 bram_we   <= {BYTE_LANES{1'b1}};

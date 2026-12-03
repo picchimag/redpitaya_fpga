@@ -31,9 +31,7 @@ module tb_trig_logger;
     wire [7:0]     bram_we;
     wire           ready, ready_buf, busy, avg_ready, trig_level;
     wire [AB-1:0]  ready_count;
-    wire [31:0]    dropped, skipped, marks;
-    wire           mark_lost;
-    reg            mark_en = 0;
+    wire [31:0]    dropped, skipped;
     wire [TSW-1:0] ts_snap, total_events;
     wire signed [15:0] energy_now;
     wire [1:0]     dir_now;
@@ -49,13 +47,12 @@ module tb_trig_logger;
         .n_delay(n_delay), .trig_dead(trig_dead),
         .dir_thr_pos(dir_thr_pos), .dir_thr_neg(dir_thr_neg),
         .trig_sel(trig_sel), .trig_invert(trig_invert),
-        .snap(snap), .ack(ack), .mark_en(mark_en),
+        .snap(snap), .ack(ack),
         .x_in(x_in), .dir_in(dir_in), .trig_bus(trig_bus),
         .bram_addr(bram_addr), .bram_din(bram_din),
         .bram_en(bram_en), .bram_we(bram_we),
         .ready(ready), .ready_buf(ready_buf), .ready_count(ready_count),
         .dropped(dropped), .skipped(skipped),
-        .marks(marks), .mark_lost(mark_lost),
         .ts_snap(ts_snap), .total_events(total_events),
         .busy(busy), .avg_ready(avg_ready), .trig_level(trig_level),
         .energy_now(energy_now), .dir_now(dir_now)
@@ -71,12 +68,6 @@ module tb_trig_logger;
         cap_n = cap_n + 1;
     end
 
-    // Independent cycle counter, so the expected marker interval is measured
-    // rather than arithmetic on repeat() counts.
-    integer cyc = 0;
-    always @(posedge clk) cyc = cyc + 1;
-    integer c_e1, c_e2;
-
     integer errors = 0;
     task check(input cond, input [255:0] name);
         begin
@@ -91,8 +82,6 @@ module tb_trig_logger;
         f_dir = (r[47:46] == 2'b01) ? 3'sd1 : ((r[47:46] == 2'b11) ? -3'sd1 : 3'sd0);
     endfunction
     function signed [15:0] f_e (input [63:0] r); f_e = r[63:48]; endfunction
-    function        [1:0]  f_code(input [63:0] r); f_code = r[47:46]; endfunction
-    function        [15:0] f_idx (input [63:0] r); f_idx  = r[63:48]; endfunction
 
     integer i;
     reg [TSW-1:0] t_edge;
@@ -291,112 +280,6 @@ module tb_trig_logger;
         @(negedge clk) trig_bus[7] = 1; repeat (3) @(negedge clk); trig_bus[7] = 0;
         repeat (40) @(negedge clk);
         check(cap_n == i + 1, "trig_sel=7 triggers on pin 7");
-
-        // ---------------------------------------------------------
-        // 12. direction-change markers (clock calibration)
-        //
-        // A reference square wave on IN2 gives one marker per edge, carrying
-        // direction code 2'b10 -- the code the direction encoder never
-        // produces -- and the flip index in the energy field.
-        // ---------------------------------------------------------
-        trig_sel = 0; trig_bus = 0;
-        // Drain both buffers first: earlier sections left them full and
-        // unacked, and a held buffer drops everything (counted in dropped),
-        // markers included.
-        repeat (3) begin
-            ack = 1; repeat (2) @(negedge clk); ack = 0; repeat (3) @(negedge clk);
-        end
-        check(ready === 1'b0, "both buffers drained before the marker tests");
-        dir_thr_pos = 0; dir_thr_neg = 0;    // hard sign test: one crossing per edge
-        dir_in = 2000;                        // start positive
-        repeat (5) @(negedge clk);
-
-        i = cap_n;
-        check(marks === 32'd0, "no marks counted while mark_en is low");
-
-        // enabling must not emit a marker for a change that happened while off
-        dir_in = -2000;
-        repeat (4) @(negedge clk);
-        mark_en = 1;
-        repeat (6) @(negedge clk);
-        check(cap_n == i,    "enabling mark_en emits no marker on its own");
-        check(marks === 32'd0, "and counts no flip");
-
-        // first real edge of the reference square
-        @(negedge clk) dir_in = 2000; c_e1 = cyc;
-        repeat (6) @(negedge clk);
-        check(cap_n == i + 1,                   "a direction change writes a marker");
-        check(f_code(cap_data[i]) === 2'b10,    "marker carries direction code 2'b10");
-        check(f_idx(cap_data[i])  === 16'd0,    "first marker has flip index 0");
-        check(f_ts(cap_data[i])   !== 0,        "marker carries a timestamp");
-        check(marks === 32'd1,                  "marks counts the flip");
-        t_edge = f_ts(cap_data[i]);
-
-        // second edge: index increments, timestamp advances
-        repeat (20) @(negedge clk);
-        @(negedge clk) dir_in = -2000; c_e2 = cyc;
-        repeat (6) @(negedge clk);
-        check(cap_n == i + 2,                        "the next edge writes another marker");
-        check(f_idx(cap_data[i+1]) === 16'd1,        "flip index increments");
-        check(f_ts(cap_data[i+1]) > t_edge,          "marker timestamps increase");
-        // The measurement that matters: the cycles between two markers equal
-        // the cycles between the two reference edges. That identity is what
-        // turns the reference square wave into a frequency measurement of this
-        // clock, so if it ever breaks the whole calibration is wrong.
-        check(f_ts(cap_data[i+1]) - t_edge === (c_e2 - c_e1),
-              "marker interval == the cycles between the reference edges");
-        check(marks === 32'd2,                       "marks counts both flips");
-        check(mark_lost === 1'b0,                    "no marker was lost");
-
-        // a marker and an event in flight together: the event takes the port,
-        // the marker follows, and neither is lost
-        n_delay = 2; trig_dead = 0;
-        repeat (4) @(negedge clk);
-        i = cap_n;
-        @(negedge clk) trig_bus[0] = 1; dir_in = 2000;   // trigger and edge together
-        repeat (2) @(negedge clk) trig_bus[0] = 0;
-        repeat (20) @(negedge clk);
-        check(cap_n == i + 2, "an event and a marker in the same cycle both get written");
-        check((f_code(cap_data[i]) === 2'b10) ^ (f_code(cap_data[i+1]) === 2'b10),
-              "exactly one of the two is the marker");
-        check(mark_lost === 1'b0, "neither was lost");
-
-        // A marker arriving during a LONG n_delay wait is stored before the
-        // event, yet carries a LATER timestamp -- so the mixed stream is not
-        // monotonic. This is the hazard that makes split_markers() mandatory
-        // on the host, and the reason unwrap_ts() tests for a drop of half the
-        // counter span rather than for any drop at all.
-        n_delay = 30; trig_dead = 0;
-        repeat (3) begin
-            ack = 1; repeat (2) @(negedge clk); ack = 0; repeat (3) @(negedge clk);
-        end
-        @(negedge clk) dir_in = -2000;      // this flip emits its own marker
-        repeat (10) @(negedge clk);
-        i = cap_n;
-        @(negedge clk) trig_bus[0] = 1;
-        repeat (2) @(negedge clk) trig_bus[0] = 0;
-        repeat (10) @(negedge clk);
-        @(negedge clk) dir_in = 2000;       // flip while the FSM is still waiting
-        repeat (60) @(negedge clk);
-        check(cap_n == i + 2, "a marker during the n_delay wait is not lost");
-        check(f_code(cap_data[i]) === 2'b10,
-              "the marker is stored ahead of the event");
-        check(f_code(cap_data[i+1]) !== 2'b10, "and the event follows it");
-        check(f_ts(cap_data[i]) > f_ts(cap_data[i+1]),
-              "yet carries a later timestamp: the mixed stream is NOT monotonic");
-
-        // no marker while the direction is steady
-        i = cap_n;
-        repeat (30) @(negedge clk);
-        check(cap_n == i, "a steady direction writes no markers");
-
-        // disabling stops them again
-        mark_en = 0;
-        repeat (3) @(negedge clk);
-        i = cap_n;
-        @(negedge clk) dir_in = -2000;
-        repeat (10) @(negedge clk);
-        check(cap_n == i, "mark_en low stops markers");
 
         // ---------------------------------------------------------
         // Dump every captured record so the host-side unpack() can be

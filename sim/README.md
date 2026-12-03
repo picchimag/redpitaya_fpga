@@ -42,6 +42,27 @@ gitignored.
   rejection into `skipped`, buffer fill -> `ready`/`ready_count`/`ack` ->
   ping-pong swap, `ts_snap`, `trig_invert`, `trig_sel`.
 
+- **`tb_trig_logger_clock_count.v`** -- `rtl/trig_logger_clock_count.v`. The
+  43 checks above plus 25 more for the direction-change markers: enable and
+  disable, the `2'b10` code and the flip index, the interval identity against
+  an independently counted reference, event-vs-marker arbitration for the one
+  BRAM write port, and the deliberately non-monotonic interleaving. 68 total.
+
+  ```bash
+  xvlog tb_trig_logger_clock_count.v ../rtl/trig_logger_clock_count.v
+  xelab tb_trig_logger_clock_count -s ccsim && xsim ccsim -runall
+  ```
+
+- **`tb_trig_logger_clock_count_axi.v`** --
+  `rtl/trig_logger_clock_count_axi_wrap.v`. The 25 AXI checks plus `mark_en`
+  (control bit 5) round-tripping and `marks` (regs[21], 0x54) rejecting
+  writes.
+
+  ```bash
+  xvlog tb_trig_logger_clock_count_axi.v ../rtl/trig_logger_clock_count_axi_wrap.v ../rtl/trig_logger_clock_count.v
+  xelab tb_trig_logger_clock_count_axi -s ccaxisim && xsim ccaxisim -runall
+  ```
+
 ## Cross-checking the record layout against the host
 
 `tb_trig_logger.v` also writes `records.hex`, one 64-bit record per line,
@@ -54,7 +75,15 @@ xsim tbsim -runall && python check_records.py
 ```
 
 It prints the decoded timestamp / direction / energy per record and ends with
-`RTL AND HOST LAYOUTS AGREE`. This is the check worth having: the event_logger
+`RTL AND HOST LAYOUTS AGREE`. `tb_trig_logger_clock_count.v` does the same
+through `records_clock_count.hex` and `check_records_clock_count.py`, which
+additionally splits the marker stream out with `split_markers()` and shows the
+backwards step the event/marker interleaving produces:
+
+```bash
+xsim ccsim -runall && python check_records_clock_count.py
+```
+ This is the check worth having: the event_logger
 v1-vs-v2 record layout mismatch was silent on the FPGA and on the host, and
 only showed up as an energy axis off by 2x. Run it after touching either the
 record packing in `trig_logger.v` or `unpack()` in `trig_logger.py`.

@@ -32,6 +32,7 @@ sim/*.log
 sim/*.pb
 sim/*.wdb
 sim/records.hex
+sim/records_clock_count.hex
 # xsim run from the repo root rather than sim/
 /xsim.dir/
 /xvlog.*

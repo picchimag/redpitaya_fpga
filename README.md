@@ -62,6 +62,9 @@ bind): [docs/vivado_howto.md](docs/vivado_howto.md).
 Per-design notes live in `docs/`: [docs/mca_timestamp.md](docs/mca_timestamp.md)
 (MCA + microsecond event logger) and
 [docs/trig_logger.md](docs/trig_logger.md) (digitally triggered 3-input logger
--- boxcar energy, piezo direction, DIO trigger).
+-- boxcar energy, piezo direction, DIO trigger) and
+[docs/trig_logger_clock_count.md](docs/trig_logger_clock_count.md) (the same
+logger plus direction-change markers that time a reference square wave on IN2,
+for clock calibration -- a separate design, `trig_logger` is left untouched).
 
 See `TASKS.md` and `LESSONSLEARNED.md` for ongoing work and gotchas.
